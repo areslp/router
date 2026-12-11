@@ -366,7 +366,8 @@ struct CliArgs {
     #[arg(long, default_value_t = vllm_router_rs::server::DEFAULT_POOL_IDLE_TIMEOUT_SECS)]
     pool_idle_timeout_secs: u64,
 
-    /// Maximum number of concurrent requests allowed
+    /// Maximum number of in-flight requests. Held until the response body
+    /// finishes or is dropped, including streams. Does not set a request rate.
     #[arg(long, default_value_t = 32768)]
     max_concurrent_requests: usize,
 

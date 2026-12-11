@@ -188,3 +188,40 @@ def test_rate_limit_429_carries_retry_after(router_manager, mock_worker_manager)
     throttled = [retry_after for code, retry_after in results if code == 429]
     assert throttled, f"no request was throttled: {results}"
     assert all(v is not None and int(v) >= 1 for v in throttled), results
+
+
+@pytest.mark.integration
+def test_unset_rate_does_not_cap_sequential_throughput(
+    router_manager, mock_worker_manager
+):
+    """Leaving the rate unset must not turn the concurrency cap into N requests/second.
+
+    Tokens are consumed at admission and are not returned when a request
+    finishes. Deriving the refill rate from `--max-concurrent-requests` would
+    429 a fast sequence after that many requests, even with every slot free.
+    """
+    _, urls, _ = mock_worker_manager.start_workers(n=1)
+    rh = router_manager.start_router(
+        worker_urls=urls,
+        policy="round_robin",
+        extra={
+            "max_concurrent_requests": 4,
+            "queue_size": 0,
+        },
+    )
+
+    codes = []
+    for i in range(8):
+        response = requests.post(
+            f"{rh.url}/v1/completions",
+            json={
+                "model": "test-model",
+                "prompt": f"s{i}",
+                "max_tokens": 1,
+                "stream": False,
+            },
+            timeout=3,
+        )
+        codes.append(response.status_code)
+
+    assert codes == [200] * 8, codes

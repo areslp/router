@@ -283,4 +283,22 @@ mod tests {
             .expect("token return did not wake the waiter")
             .unwrap();
     }
+
+    #[tokio::test]
+    async fn wait_until_available_does_not_miss_a_return_before_sleep() {
+        for _ in 0..32 {
+            let bucket = TokenBucket::new(1, 1);
+            assert!(bucket.try_acquire(1.0).await.is_ok());
+            let waiter = {
+                let bucket = bucket.clone();
+                tokio::spawn(async move { bucket.wait_until_available(1.0).await })
+            };
+            tokio::task::yield_now().await;
+            bucket.return_tokens(1.0).await;
+            tokio::time::timeout(Duration::from_millis(200), waiter)
+                .await
+                .expect("return_tokens lost the wakeup and fell back to the refill sleep")
+                .unwrap();
+        }
+    }
 }

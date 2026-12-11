@@ -10,10 +10,11 @@ use axum::{
 };
 use http_body::{Frame, SizeHint};
 use rand::Rng;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tower::{Layer, Service};
 use tower_http::classify::ServerErrorsFailureClass;
 use tower_http::trace::{MakeSpan, OnFailure, OnRequest, OnResponse, TraceLayer};
@@ -386,34 +387,124 @@ pub fn log_request(entry: RequestLogEntry) {
 
 // ============ Concurrency Limiting with Queue Support ============
 
-/// Request queue entry
+/// Request waiting for admission. The queue-budget permit is owned by
+/// `QueueMembership` on the request task, so a client cancel frees the slot
+/// even while an earlier waiter is blocked in the processor.
 struct QueuedRequest {
+    id: u64,
     /// Time when the request was queued
     queued_at: tokio::time::Instant,
     /// Channel to send the permit back when acquired
     permit_tx: oneshot::Sender<Result<QueueGrant, QueueRejection>>,
-    /// Counts this request even after it leaves the channel.
-    queue_slot: OwnedSemaphorePermit,
 }
 
-#[derive(Clone)]
-pub struct ConcurrencyQueueSender {
-    tx: mpsc::Sender<QueuedRequest>,
+struct QueueInner {
     slots: Arc<Semaphore>,
+    entries: Mutex<VecDeque<QueuedRequest>>,
+    notify: tokio::sync::Notify,
+    senders: AtomicUsize,
+    closed: AtomicBool,
+    next_id: AtomicU64,
+}
+
+impl QueueInner {
+    fn lock_entries(&self) -> std::sync::MutexGuard<'_, VecDeque<QueuedRequest>> {
+        self.entries.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn pop(&self) -> Option<QueuedRequest> {
+        self.lock_entries().pop_front()
+    }
+
+    async fn recv(&self) -> Option<QueuedRequest> {
+        loop {
+            // Register before reading the queue so an enqueue cannot land in
+            // the gap between an empty check and `notified()`.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(request) = self.pop() {
+                return Some(request);
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return None;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Holds one queue-budget permit until the request leaves the queue or is canceled.
+struct QueueMembership {
+    inner: Arc<QueueInner>,
+    id: u64,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Drop for QueueMembership {
+    fn drop(&mut self) {
+        let mut entries = self.inner.lock_entries();
+        if let Some(pos) = entries.iter().position(|entry| entry.id == self.id) {
+            // Still buffered behind the processor. Dropping the sender cancels
+            // admission without waiting for that head to advance.
+            entries.remove(pos);
+        }
+        drop(entries);
+        self.permit.take();
+    }
+}
+
+pub struct ConcurrencyQueueSender {
+    inner: Arc<QueueInner>,
+}
+
+impl Clone for ConcurrencyQueueSender {
+    fn clone(&self) -> Self {
+        self.inner.senders.fetch_add(1, Ordering::Relaxed);
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl Drop for ConcurrencyQueueSender {
+    fn drop(&mut self) {
+        if self.inner.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.inner.closed.store(true, Ordering::Release);
+            self.inner.notify.notify_waiters();
+        }
+    }
 }
 
 impl ConcurrencyQueueSender {
-    fn try_enqueue(&self) -> Option<oneshot::Receiver<Result<QueueGrant, QueueRejection>>> {
-        let queue_slot = self.slots.clone().try_acquire_owned().ok()?;
+    fn try_enqueue(
+        &self,
+    ) -> Option<(
+        QueueMembership,
+        oneshot::Receiver<Result<QueueGrant, QueueRejection>>,
+    )> {
+        let permit = Arc::clone(&self.inner.slots).try_acquire_owned().ok()?;
         let (permit_tx, permit_rx) = oneshot::channel();
-        self.tx
-            .try_send(QueuedRequest {
-                queued_at: tokio::time::Instant::now(),
-                permit_tx,
-                queue_slot,
-            })
-            .ok()?;
-        Some(permit_rx)
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut entries = self.inner.lock_entries();
+        if self.inner.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        entries.push_back(QueuedRequest {
+            id,
+            queued_at: tokio::time::Instant::now(),
+            permit_tx,
+        });
+        drop(entries);
+        self.inner.notify.notify_one();
+        Some((
+            QueueMembership {
+                inner: Arc::clone(&self.inner),
+                id,
+                permit: Some(permit),
+            },
+            permit_rx,
+        ))
     }
 }
 
@@ -426,12 +517,14 @@ enum QueueRejection {
 /// Own both reservations across the oneshot handoff until dispatch starts.
 struct QueueGrant {
     permit: OwnedSemaphorePermit,
-    rate: crate::core::token_bucket::TokenReservation,
+    rate: Option<crate::core::token_bucket::TokenReservation>,
 }
 
 impl QueueGrant {
     fn dispatch(self) -> OwnedSemaphorePermit {
-        self.rate.commit();
+        if let Some(rate) = self.rate {
+            rate.commit();
+        }
         self.permit
     }
 }
@@ -447,23 +540,23 @@ pub struct QueueMetrics {
 
 /// Queue processor that handles queued requests
 pub struct QueueProcessor {
-    token_bucket: Arc<TokenBucket>,
+    token_bucket: Option<Arc<TokenBucket>>,
     concurrency_semaphore: Arc<Semaphore>,
-    queue_rx: mpsc::Receiver<QueuedRequest>,
+    queue: Arc<QueueInner>,
     queue_timeout: Duration,
 }
 
 impl QueueProcessor {
     fn new(
-        token_bucket: Arc<TokenBucket>,
+        token_bucket: Option<Arc<TokenBucket>>,
         concurrency_semaphore: Arc<Semaphore>,
-        queue_rx: mpsc::Receiver<QueuedRequest>,
+        queue: Arc<QueueInner>,
         queue_timeout: Duration,
     ) -> Self {
         Self {
             token_bucket,
             concurrency_semaphore,
-            queue_rx,
+            queue,
             queue_timeout,
         }
     }
@@ -472,55 +565,21 @@ impl QueueProcessor {
         let Self {
             token_bucket,
             concurrency_semaphore,
-            mut queue_rx,
+            queue,
             queue_timeout,
         } = self;
         info!("Starting concurrency queue processor");
 
-        // Process queued requests in order. Each owns a queue slot until the
-        // admission attempt ends, including while it waits outside the channel.
-        while let Some(mut queued) = queue_rx.recv().await {
+        // Process queued requests in order. Each request keeps its queue-budget
+        // permit on the waiter until that waiter completes or is canceled.
+        while let Some(mut queued) = queue.recv().await {
             let deadline = queued.queued_at + queue_timeout;
-            let acquisition = tokio::time::timeout_at(deadline, async {
-                let token_bucket = token_bucket.clone();
-                let concurrency_semaphore = concurrency_semaphore.clone();
-
-                if tokio::time::Instant::now() >= deadline {
-                    return Some(Err(QueueRejection::DeadlineExpired));
-                }
-
-                let permit = tokio::select! {
-                    biased;
-                    _ = queued.permit_tx.closed() => return None,
-                    result = concurrency_semaphore.acquire_owned() => match result {
-                        Ok(permit) => permit,
-                        Err(_) => return Some(Err(QueueRejection::SemaphoreClosed)),
-                    },
-                };
-
-                loop {
-                    if queued.permit_tx.is_closed() {
-                        return None;
-                    }
-
-                    tokio::select! {
-                        biased;
-                        _ = queued.permit_tx.closed() => return None,
-                        _ = token_bucket.wait_until_available(1.0) => {}
-                    }
-
-                    if queued.permit_tx.is_closed() {
-                        return None;
-                    }
-
-                    if let Ok(rate) = token_bucket.try_reserve(1.0).await {
-                        return Some(Ok(QueueGrant { permit, rate }));
-                    }
-                }
-            })
+            let acquisition = tokio::time::timeout_at(
+                deadline,
+                admit_queued(&mut queued, deadline, &token_bucket, &concurrency_semaphore),
+            )
             .await;
 
-            drop(queued.queue_slot);
             match acquisition {
                 Ok(Some(Ok(grant))) => {
                     if queued.permit_tx.send(Ok(grant)).is_err() {
@@ -545,6 +604,69 @@ impl QueueProcessor {
     }
 }
 
+/// Admit one dequeued request. `timeout_at` polls this future before its timer,
+/// so a permit that becomes ready on the same poll as an already-expired
+/// deadline would otherwise be granted. Recheck the deadline after each wait.
+async fn admit_queued(
+    queued: &mut QueuedRequest,
+    deadline: tokio::time::Instant,
+    token_bucket: &Option<Arc<TokenBucket>>,
+    concurrency_semaphore: &Arc<Semaphore>,
+) -> Option<Result<QueueGrant, QueueRejection>> {
+    if tokio::time::Instant::now() >= deadline {
+        return Some(Err(QueueRejection::DeadlineExpired));
+    }
+
+    let permit = tokio::select! {
+        biased;
+        _ = queued.permit_tx.closed() => return None,
+        result = Arc::clone(concurrency_semaphore).acquire_owned() => match result {
+            Ok(permit) => permit,
+            Err(_) => return Some(Err(QueueRejection::SemaphoreClosed)),
+        },
+    };
+
+    if queued.permit_tx.is_closed() {
+        return None;
+    }
+    if tokio::time::Instant::now() >= deadline {
+        return Some(Err(QueueRejection::DeadlineExpired));
+    }
+
+    let Some(token_bucket) = token_bucket.as_ref() else {
+        return Some(Ok(QueueGrant { permit, rate: None }));
+    };
+
+    loop {
+        if queued.permit_tx.is_closed() {
+            return None;
+        }
+
+        tokio::select! {
+            biased;
+            _ = queued.permit_tx.closed() => return None,
+            _ = token_bucket.wait_until_available(1.0) => {}
+        }
+
+        if queued.permit_tx.is_closed() {
+            return None;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Some(Err(QueueRejection::DeadlineExpired));
+        }
+
+        if let Ok(rate) = token_bucket.try_reserve(1.0).await {
+            if tokio::time::Instant::now() >= deadline {
+                return Some(Err(QueueRejection::DeadlineExpired));
+            }
+            return Some(Ok(QueueGrant {
+                permit,
+                rate: Some(rate),
+            }));
+        }
+    }
+}
+
 /// State for the concurrency limiter
 pub struct ConcurrencyLimiter {
     pub queue_tx: Option<ConcurrencyQueueSender>,
@@ -553,22 +675,30 @@ pub struct ConcurrencyLimiter {
 impl ConcurrencyLimiter {
     /// Create new concurrency limiter with optional queue
     pub fn new(
-        token_bucket: Arc<TokenBucket>,
+        token_bucket: Option<Arc<TokenBucket>>,
         concurrency_semaphore: Arc<Semaphore>,
         queue_size: usize,
         queue_timeout: Duration,
     ) -> (Self, Option<QueueProcessor>) {
         if queue_size > 0 {
-            let (queue_tx, queue_rx) = mpsc::channel(queue_size);
-            let processor =
-                QueueProcessor::new(token_bucket, concurrency_semaphore, queue_rx, queue_timeout);
+            let queue = Arc::new(QueueInner {
+                slots: Arc::new(Semaphore::new(queue_size)),
+                entries: Mutex::new(VecDeque::new()),
+                notify: tokio::sync::Notify::new(),
+                senders: AtomicUsize::new(1),
+                closed: AtomicBool::new(false),
+                next_id: AtomicU64::new(1),
+            });
+            let processor = QueueProcessor::new(
+                token_bucket,
+                concurrency_semaphore,
+                Arc::clone(&queue),
+                queue_timeout,
+            );
 
             (
                 Self {
-                    queue_tx: Some(ConcurrencyQueueSender {
-                        tx: queue_tx,
-                        slots: Arc::new(Semaphore::new(queue_size)),
-                    }),
+                    queue_tx: Some(ConcurrencyQueueSender { inner: queue }),
                 },
                 Some(processor),
             )
@@ -653,15 +783,30 @@ impl Drop for EmbeddingsQueueMetricGuard {
     }
 }
 
+/// Why admission failed before the request could run.
+enum RejectionCause {
+    /// A concurrency permit was available, but the rate bucket was empty.
+    Rate,
+    /// No concurrency permit, or the queue could not take another waiter.
+    Concurrency,
+}
+
 /// A 429 carrying a `Retry-After` hint.
 ///
 /// Without the header OpenAI-compatible SDKs treat the 429 as non-retryable and
 /// surface it to the caller instead of backing off, so a bare 429 turns a transient
-/// queue-full into a hard failure. The hint comes from the token bucket rather than a
-/// new knob. When concurrency slots are full, the one-second minimum is only a
-/// retry hint: the bucket cannot predict when a streaming response will finish.
-async fn too_many_requests(token_bucket: &TokenBucket) -> Response {
-    let seconds = token_bucket.seconds_until_available(1.0).await.ceil() as u64;
+/// queue-full into a hard failure. A rate rejection reports the bucket refill time.
+/// A concurrency rejection uses a one-second floor: streaming responses hold their
+/// permits until the body ends, and the bucket cannot predict that. Using the
+/// bucket there advertises `Retry-After: 1` whenever it happens to be full.
+async fn too_many_requests(token_bucket: Option<&TokenBucket>, cause: RejectionCause) -> Response {
+    let seconds = match cause {
+        RejectionCause::Rate => {
+            let bucket = token_bucket.expect("rate rejection requires a token bucket");
+            bucket.seconds_until_available(1.0).await.ceil() as u64
+        }
+        RejectionCause::Concurrency => 1,
+    };
     let mut response = StatusCode::TOO_MANY_REQUESTS.into_response();
     response
         .headers_mut()
@@ -679,18 +824,25 @@ pub async fn concurrency_limit_middleware(
     let is_embeddings = request.uri().path().contains("/v1/embeddings");
     let token_bucket = app_state.context.rate_limiter.clone();
     let concurrency_semaphore = app_state.context.concurrency_semaphore.clone();
+    let mut rejection = RejectionCause::Concurrency;
 
-    // Acquire concurrency before consuming a rate token.
+    // Acquire concurrency before consuming a rate token. An unset rate limit
+    // skips the bucket entirely.
     match concurrency_semaphore.clone().try_acquire_owned() {
         Ok(permit) => {
-            if token_bucket.try_acquire(1.0).await.is_ok() {
-                debug!("Acquired concurrency permit and rate token immediately");
+            let rate_denied = match token_bucket.as_ref() {
+                Some(bucket) => bucket.try_acquire(1.0).await.is_err(),
+                None => false,
+            };
+            if rate_denied {
+                drop(permit);
+                rejection = RejectionCause::Rate;
+                warn!("Rate limit exhausted, attempting to queue request");
+            } else {
+                debug!("Acquired concurrency permit");
                 let response = next.run(request).await;
                 return hold_permit_for_body(response, permit);
             }
-
-            drop(permit);
-            warn!("Rate limit exhausted, attempting to queue request");
         }
         Err(TryAcquireError::Closed) => {
             warn!("Concurrency limiter closed; returning 503");
@@ -706,10 +858,11 @@ pub async fn concurrency_limit_middleware(
         debug!("No immediate admission available, attempting to queue request");
 
         match queue_tx.try_enqueue() {
-            Some(permit_rx) => {
+            Some((membership, permit_rx)) => {
                 let queue_metric = EmbeddingsQueueMetricGuard::new(is_embeddings);
                 let permit_result = permit_rx.await;
                 drop(queue_metric);
+                drop(membership);
 
                 match permit_result {
                     Ok(Ok(grant)) => {
@@ -734,12 +887,12 @@ pub async fn concurrency_limit_middleware(
             }
             None => {
                 warn!("Request queue is full, returning 429");
-                too_many_requests(&token_bucket).await
+                too_many_requests(token_bucket.as_deref(), rejection).await
             }
         }
     } else {
         warn!("No admission capacity available and queuing is disabled, returning 429");
-        too_many_requests(&token_bucket).await
+        too_many_requests(token_bucket.as_deref(), rejection).await
     }
 }
 
@@ -755,13 +908,19 @@ mod queue_grant_tests {
     ) {
         let bucket = Arc::new(TokenBucket::new(1, 1));
         let semaphore = Arc::new(Semaphore::new(1));
-        let (limiter, processor) =
-            ConcurrencyLimiter::new(bucket.clone(), semaphore.clone(), 1, Duration::from_secs(5));
+        let (limiter, processor) = ConcurrencyLimiter::new(
+            Some(bucket.clone()),
+            semaphore.clone(),
+            1,
+            Duration::from_secs(5),
+        );
         let queue_tx = limiter.queue_tx.unwrap();
-        let permit_rx = queue_tx.try_enqueue().unwrap();
+        let (membership, permit_rx) = queue_tx.try_enqueue().unwrap();
         // Drive the real processor to completion without polling the receiver.
+        // The membership must stay alive until the processor has taken the entry.
         drop(queue_tx);
         processor.unwrap().run().await;
+        drop(membership);
         (bucket, semaphore, permit_rx)
     }
 
@@ -771,7 +930,7 @@ mod queue_grant_tests {
         let semaphore = Arc::new(Semaphore::new(1));
         let grant = QueueGrant {
             permit: semaphore.clone().acquire_owned().await.unwrap(),
-            rate: bucket.try_reserve(1.0).await.unwrap(),
+            rate: Some(bucket.try_reserve(1.0).await.unwrap()),
         };
         let (tx, rx) = oneshot::channel();
         drop(rx);
@@ -813,5 +972,102 @@ mod queue_grant_tests {
         drop(permit);
         assert_eq!(semaphore.available_permits(), 1);
         assert!(bucket.try_acquire(1.0).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn dequeued_waiter_stays_inside_queue_budget() {
+        let semaphore = Arc::new(Semaphore::new(0));
+        let (limiter, processor) = ConcurrencyLimiter::new(
+            Some(Arc::new(TokenBucket::new(4, 100))),
+            semaphore,
+            1,
+            Duration::from_secs(5),
+        );
+        let queue = limiter.queue_tx.unwrap();
+        let processor = tokio::spawn(processor.unwrap().run());
+        let (waiter, rx) = queue.try_enqueue().unwrap();
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            queue.try_enqueue().is_none(),
+            "popping the waiter must not free a queue slot"
+        );
+        drop(waiter);
+        drop(rx);
+        drop(queue);
+        processor.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn canceled_tail_frees_queue_budget_while_head_is_blocked() {
+        let semaphore = Arc::new(Semaphore::new(0));
+        let (limiter, processor) = ConcurrencyLimiter::new(
+            Some(Arc::new(TokenBucket::new(8, 100))),
+            semaphore.clone(),
+            2,
+            Duration::from_secs(5),
+        );
+        let queue = limiter.queue_tx.unwrap();
+        let processor = tokio::spawn(processor.unwrap().run());
+        let (head, head_rx) = queue.try_enqueue().unwrap();
+        let (tail, _tail_rx) = queue.try_enqueue().unwrap();
+        assert!(queue.try_enqueue().is_none());
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        drop(tail);
+        let (replacement, replacement_rx) = queue
+            .try_enqueue()
+            .expect("canceled tail must free its queue slot while the head is still blocked");
+        assert!(queue.try_enqueue().is_none());
+
+        semaphore.add_permits(2);
+        let head_grant = tokio::time::timeout(Duration::from_secs(1), head_rx)
+            .await
+            .expect("head should be admitted once a permit exists")
+            .unwrap();
+        assert!(head_grant.is_ok());
+        let replacement_grant = tokio::time::timeout(Duration::from_secs(1), replacement_rx)
+            .await
+            .expect("replacement should be admitted after the head")
+            .unwrap();
+        assert!(replacement_grant.is_ok());
+        drop(head_grant);
+        drop(replacement_grant);
+        drop(head);
+        drop(replacement);
+        drop(queue);
+        processor.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_permit_after_deadline_is_not_granted() {
+        let semaphore = Arc::new(Semaphore::new(0));
+        let bucket = Some(Arc::new(TokenBucket::new(4, 1_000)));
+        let (tx, _rx) = oneshot::channel();
+        let queued_at = tokio::time::Instant::now();
+        let mut queued = QueuedRequest {
+            id: 1,
+            queued_at,
+            permit_tx: tx,
+        };
+        let deadline = queued_at + Duration::from_millis(25);
+        let sem = semaphore.clone();
+        let admit =
+            tokio::spawn(async move { admit_queued(&mut queued, deadline, &bucket, &sem).await });
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        // The waiter is parked on the semaphore. Move the clock past the
+        // deadline without polling it, then release the permit so the next
+        // poll observes a ready permit and an expired deadline together.
+        tokio::time::advance(Duration::from_millis(25)).await;
+        semaphore.add_permits(1);
+        let result = admit.await.unwrap();
+        assert!(
+            matches!(result, Some(Err(QueueRejection::DeadlineExpired))),
+            "an expired waiter must not be admitted when the permit is ready"
+        );
     }
 }

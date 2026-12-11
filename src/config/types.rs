@@ -75,13 +75,15 @@ pub struct RouterConfig {
     pub log_level: Option<String>,
     /// Custom request ID headers to check (defaults to common headers)
     pub request_id_headers: Option<Vec<String>>,
-    /// Maximum concurrent requests allowed (for rate limiting)
+    /// Maximum number of in-flight requests. The slot is held until the response
+    /// body finishes or is dropped, including streaming responses.
     pub max_concurrent_requests: usize,
-    /// Queue size for pending requests when max concurrent limit reached (0 = no queue, return 429 immediately)
+    /// Queue size for pending requests when the concurrency limit is reached (0 = no queue, return 429 immediately)
     pub queue_size: usize,
     /// Maximum time (in seconds) a request can wait in queue before timing out
     pub queue_timeout_secs: u64,
-    /// Token bucket refill rate (tokens per second). If not set, defaults to max_concurrent_requests
+    /// Optional request-admission rate in tokens per second. `None` applies no
+    /// rate limit. These are admission tokens, not generated model tokens.
     pub rate_limit_tokens_per_second: Option<usize>,
     /// CORS allowed origins
     pub cors_allowed_origins: Vec<String>,

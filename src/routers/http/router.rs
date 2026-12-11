@@ -2847,21 +2847,18 @@ impl Router {
                 (None, None)
             };
 
-            // Spawn task to forward stream and detect completion
+            // Spawn task to forward stream and detect completion.
+            // `LoadTrackedBody::drop` aborts this task when the client drops the
+            // body, including while the upstream read is stalled. Selecting on
+            // `tx.closed()` here cannot run after that abort. The untracked
+            // branch below has no abort handle, so it selects on receiver close.
             let producer_load = load.clone();
             let producer = tokio::spawn(async move {
                 let mut stream = stream;
                 let mut usage_stripper = strip_usage.then(SseUsageStripper::default);
                 let mut first_sse = true;
                 let mut stream_succeeded = true;
-                while let Some(chunk) = tokio::select! {
-                    biased;
-                    _ = tx.closed() => {
-                        stream_succeeded = false;
-                        None
-                    }
-                    chunk = stream.next() => chunk,
-                } {
+                while let Some(chunk) = stream.next().await {
                     match chunk {
                         Ok(bytes) => {
                             if completion_echo.is_none() {
@@ -2972,7 +2969,8 @@ impl Router {
                 None
             };
 
-            // Spawn task to forward stream
+            // No `LoadTrackedBody` abort handle on this path. Wake when the
+            // client drops the body so a stalled upstream read does not outlive it.
             tokio::spawn(async move {
                 let mut stream = stream;
                 let mut first_sse = true;
@@ -4301,7 +4299,18 @@ impl RouterTrait for Router {
                     tokio::spawn(async move {
                         let mut stream = stream;
                         let mut stream_ok = true;
-                        while let Some(chunk) = stream.next().await {
+                        // Program-tracked Responses streams are not aborted with
+                        // the body. A stalled upstream item would otherwise keep
+                        // the producer and the Program completion alive after
+                        // the client disconnects.
+                        while let Some(chunk) = tokio::select! {
+                            biased;
+                            _ = tx.closed() => {
+                                stream_ok = false;
+                                None
+                            }
+                            chunk = stream.next() => chunk,
+                        } {
                             match chunk {
                                 Ok(bytes) => {
                                     if let Some(completion) = &completion {
@@ -8452,6 +8461,57 @@ mod tests {
 
         // Drop the downstream body while the backend is waiting to send its next frame.
         drop(body);
+        let closed = tokio::time::timeout(timeout, upstream_tx.closed()).await;
+        server.abort();
+        closed.expect("dropping the response must close the stalled upstream body");
+    }
+
+    #[tokio::test]
+    async fn transparent_responses_disconnect_closes_stalled_upstream_body() {
+        let (upstream_tx, upstream_rx) =
+            tokio::sync::mpsc::unbounded_channel::<Result<bytes::Bytes, std::io::Error>>();
+        upstream_tx
+            .send(Ok(bytes::Bytes::from_static(
+                b"data: {\"type\":\"response.output_text.delta\"}\n\n",
+            )))
+            .unwrap();
+        let upstream_rx = Arc::new(Mutex::new(Some(upstream_rx)));
+        let app = axum::Router::new().route(
+            "/v1/responses",
+            axum::routing::post(move || {
+                let upstream_rx = upstream_rx.lock().take().unwrap();
+                async move { Body::from_stream(UnboundedReceiverStream::new(upstream_rx)) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut router = router_pointing_at(listener.local_addr().unwrap());
+        router.program_scheduler = Some(Arc::new(ProgramScheduler::new(
+            ProgramSchedulerConfig::default(),
+        )));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let body = serde_json::json!({
+            "model": "m",
+            "input": "hello",
+            "stream": true,
+            "vllm_xargs": {"agentic_context": {"program_id": "p", "expected_resume": false}}
+        });
+        let timeout = Duration::from_secs(5);
+        let response = tokio::time::timeout(
+            timeout,
+            router.route_transparent(None, "/v1/responses", &Method::POST, body),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut response_body = response.into_body().into_data_stream();
+        tokio::time::timeout(timeout, response_body.next())
+            .await
+            .expect("the upstream must start streaming")
+            .unwrap()
+            .unwrap();
+        assert!(!upstream_tx.is_closed());
+
+        drop(response_body);
         let closed = tokio::time::timeout(timeout, upstream_tx.closed()).await;
         server.abort();
         closed.expect("dropping the response must close the stalled upstream body");

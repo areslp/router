@@ -577,6 +577,22 @@ impl ConfigValidator {
             });
         }
 
+        let max_permits = tokio::sync::Semaphore::MAX_PERMITS;
+        if config.max_concurrent_requests > max_permits {
+            return Err(ConfigError::InvalidValue {
+                field: "max_concurrent_requests".to_string(),
+                value: config.max_concurrent_requests.to_string(),
+                reason: format!("Must be <= {max_permits}, the semaphore permit limit"),
+            });
+        }
+        if config.queue_size > max_permits {
+            return Err(ConfigError::InvalidValue {
+                field: "queue_size".to_string(),
+                value: config.queue_size.to_string(),
+                reason: format!("Must be <= {max_permits}, the semaphore permit limit"),
+            });
+        }
+
         Ok(())
     }
 
@@ -1014,6 +1030,29 @@ fn strictly_increasing_usize(values: &[usize]) -> bool {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn semaphore_permit_counts_above_the_tokio_limit_are_rejected() {
+        let mut config = RouterConfig::new(
+            RoutingMode::Regular {
+                worker_urls: vec!["http://worker:8000".to_string()],
+            },
+            PolicyConfig::Random,
+        );
+        let too_many = tokio::sync::Semaphore::MAX_PERMITS + 1;
+        config.max_concurrent_requests = too_many;
+        let error = ConfigValidator::validate(&config).unwrap_err().to_string();
+        assert!(error.contains("max_concurrent_requests"), "{error}");
+
+        config.max_concurrent_requests = 1;
+        config.queue_size = too_many;
+        let error = ConfigValidator::validate(&config).unwrap_err().to_string();
+        assert!(error.contains("queue_size"), "{error}");
+
+        config.queue_size = tokio::sync::Semaphore::MAX_PERMITS;
+        config.max_concurrent_requests = tokio::sync::Semaphore::MAX_PERMITS;
+        assert!(ConfigValidator::validate(&config).is_ok());
+    }
 
     #[test]
     fn session_affinity_ttl_is_optional_and_bounded() {

@@ -49,7 +49,9 @@ use tracing::{error, info, warn, Level};
 pub struct AppContext {
     pub client: Client,
     pub router_config: RouterConfig,
-    pub rate_limiter: Arc<TokenBucket>,
+    /// `None` when `--rate-limit-tokens-per-second` was left unset. Concurrency
+    /// limiting still applies; an unset rate must not invent a throughput cap.
+    pub rate_limiter: Option<Arc<TokenBucket>>,
     pub concurrency_semaphore: Arc<Semaphore>,
     pub worker_registry: Arc<WorkerRegistry>,
     pub policy_registry: Arc<PolicyRegistry>,
@@ -76,8 +78,17 @@ impl AppContext {
                 source.validate(worker).map_err(|error| error.to_string())?;
             }
         }
-        let rate_limit_tokens = rate_limit_tokens_per_second.unwrap_or(max_concurrent_requests);
-        let rate_limiter = Arc::new(TokenBucket::new(max_concurrent_requests, rate_limit_tokens));
+        if max_concurrent_requests > Semaphore::MAX_PERMITS {
+            return Err(format!(
+                "max_concurrent_requests {max_concurrent_requests} exceeds Semaphore::MAX_PERMITS ({})",
+                Semaphore::MAX_PERMITS
+            ));
+        }
+        // Unset means "no request-rate limit". Deriving the refill from the
+        // concurrency cap would throttle finished requests at N per second,
+        // because admission tokens are no longer returned with the response head.
+        let rate_limiter = rate_limit_tokens_per_second
+            .map(|rate| Arc::new(TokenBucket::new(max_concurrent_requests, rate)));
         let concurrency_semaphore = Arc::new(Semaphore::new(max_concurrent_requests));
 
         let worker_registry = Arc::new(WorkerRegistry::new());
@@ -1162,6 +1173,14 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     );
 
     // Set up concurrency limiter with queue if configured
+    if config.router_config.queue_size > tokio::sync::Semaphore::MAX_PERMITS {
+        return Err(format!(
+            "queue_size {} exceeds Semaphore::MAX_PERMITS ({})",
+            config.router_config.queue_size,
+            tokio::sync::Semaphore::MAX_PERMITS
+        )
+        .into());
+    }
     let (limiter, processor) = middleware::ConcurrencyLimiter::new(
         app_context.rate_limiter.clone(),
         app_context.concurrency_semaphore.clone(),

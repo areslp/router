@@ -86,7 +86,7 @@ class RouterArgs:
     queue_size: int = 100
     # Maximum time (in seconds) a request can wait in queue before timing out
     queue_timeout_secs: int = 60
-    # Token bucket refill rate (tokens per second). If not set, defaults to max_concurrent_requests
+    # Optional request-admission rate (tokens per second). None applies no rate limit.
     rate_limit_tokens_per_second: Optional[int] = None
     # CORS allowed origins
     cors_allowed_origins: List[str] = dataclasses.field(default_factory=list)
@@ -638,7 +638,7 @@ class RouterArgs:
             f"--{prefix}max-concurrent-requests",
             type=int,
             default=RouterArgs.max_concurrent_requests,
-            help="Maximum number of concurrent requests allowed (for rate limiting)",
+            help="Maximum number of in-flight requests, held until the response body finishes or is dropped",
         )
         parser.add_argument(
             f"--{prefix}queue-size",
@@ -656,7 +656,7 @@ class RouterArgs:
             f"--{prefix}rate-limit-tokens-per-second",
             type=int,
             default=RouterArgs.rate_limit_tokens_per_second,
-            help="Token bucket refill rate (tokens per second). If not set, defaults to max_concurrent_requests",
+            help="Optional request-admission rate in tokens per second. Unset applies no rate limit",
         )
         parser.add_argument(
             f"--{prefix}cors-allowed-origins",

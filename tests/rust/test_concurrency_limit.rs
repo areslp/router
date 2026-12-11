@@ -33,13 +33,13 @@ async fn app(
     Arc<Notify>,
 ) {
     let (app, started, entered, _) =
-        app_with_queue_processor(queue_size, rate, Duration::from_secs(3), true, None).await;
+        app_with_queue_processor(queue_size, Some(rate), Duration::from_secs(3), true, None).await;
     (app, started, entered)
 }
 
 async fn app_with_queue_processor(
     queue_size: usize,
-    rate: usize,
+    rate: Option<usize>,
     queue_timeout: Duration,
     start_processor: bool,
     semaphore: Option<Arc<Semaphore>>,
@@ -51,11 +51,10 @@ async fn app_with_queue_processor(
 ) {
     let config = RouterConfig {
         max_concurrent_requests: 1,
-        rate_limit_tokens_per_second: Some(rate),
+        rate_limit_tokens_per_second: rate,
         ..Default::default()
     };
-    let mut context =
-        AppContext::new(config, reqwest::Client::new(), 1, Some(rate), vec![]).unwrap();
+    let mut context = AppContext::new(config, reqwest::Client::new(), 1, rate, vec![]).unwrap();
     if let Some(semaphore) = semaphore {
         context.concurrency_semaphore = semaphore;
     }
@@ -361,7 +360,7 @@ fn assert_retry_after(response: &Response) {
 #[tokio::test]
 async fn full_queue_returns_retry_after_without_starting_request() {
     let (app, mut started, _, processor) =
-        app_with_queue_processor(1, 100, Duration::from_secs(3), false, None).await;
+        app_with_queue_processor(1, Some(100), Duration::from_secs(3), false, None).await;
     let first = request(app.clone(), "/stream").await;
     let _tx = started.recv().await.unwrap();
     let mut queued = Box::pin(request(app.clone(), "/short"));
@@ -393,7 +392,7 @@ async fn full_queue_returns_retry_after_without_starting_request() {
 #[tokio::test]
 async fn queued_request_times_out_at_short_timeout() {
     let (app, mut started, _, _) =
-        app_with_queue_processor(1, 100, Duration::from_millis(75), true, None).await;
+        app_with_queue_processor(1, Some(100), Duration::from_millis(75), true, None).await;
     let first = request(app.clone(), "/stream").await;
     let _tx = started.recv().await.unwrap();
     let response = tokio::time::timeout(Duration::from_secs(1), request(app.clone(), "/short"))
@@ -417,7 +416,7 @@ async fn closed_semaphore_returns_503_with_or_without_queue() {
         semaphore.close();
         let (app, _, _, _) = app_with_queue_processor(
             queue_size,
-            100,
+            Some(100),
             Duration::from_secs(3),
             true,
             Some(semaphore),
@@ -440,4 +439,101 @@ async fn exhausted_rate_bucket_returns_retry_after() {
     let rejected = request(app, "/short").await;
     assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_retry_after(&rejected);
+}
+
+#[tokio::test]
+async fn unset_rate_does_not_cap_sequential_throughput_and_still_holds_streams() {
+    let (app, mut started, _, _) =
+        app_with_queue_processor(0, None, Duration::from_secs(3), true, None).await;
+    for _ in 0..8 {
+        assert_eq!(
+            request(app.clone(), "/short").await.status(),
+            StatusCode::OK
+        );
+    }
+    let stream = request(app.clone(), "/stream").await;
+    let _tx = started.recv().await.unwrap();
+    let rejected = request(app.clone(), "/short").await;
+    assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_retry_after(&rejected);
+    drop(stream);
+    wait_for_short_ok(app).await;
+}
+
+#[tokio::test]
+async fn queued_stream_holds_permit_until_body_ends() {
+    let (app, mut started, _) = app(1, 100).await;
+    let first = request(app.clone(), "/stream").await;
+    let tx1 = started.recv().await.unwrap();
+    let mut queued = tokio::spawn(request(app.clone(), "/stream"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut queued)
+            .await
+            .is_err(),
+        "the second stream should wait for the only concurrency permit"
+    );
+    drop(tx1);
+    drop(first);
+    let tx2 = tokio::time::timeout(Duration::from_secs(1), started.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let queued_response = tokio::time::timeout(Duration::from_secs(1), &mut queued)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(queued_response.status(), StatusCode::OK);
+    // The queued stream has left the queue, but it must keep the concurrency
+    // permit until its body ends. A follow-up therefore waits, and one more
+    // request fills the single queue slot.
+    let mut waiting = Box::pin(request(app.clone(), "/short"));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    let rejected = request(app.clone(), "/short").await;
+    assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+    drop(tx2);
+    queued_response.into_body().collect().await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn canceled_tail_lets_a_replacement_queue_behind_a_blocked_head() {
+    let (app, mut started, _) = app(2, 100).await;
+    let stream = request(app.clone(), "/stream").await;
+    let _tx = started.recv().await.unwrap();
+
+    let mut head = Box::pin(request(app.clone(), "/short"));
+    assert!(futures::poll!(&mut head).is_pending());
+    let mut tail = Box::pin(request(app.clone(), "/short"));
+    assert!(futures::poll!(&mut tail).is_pending());
+    drop(tail);
+
+    let mut replacement = Box::pin(request(app.clone(), "/short"));
+    assert!(
+        futures::poll!(&mut replacement).is_pending(),
+        "a canceled queued tail must free its slot before the head is admitted"
+    );
+    let overflow = request(app.clone(), "/short").await;
+    assert_eq!(overflow.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    drop(stream);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), head)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), replacement)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
 }

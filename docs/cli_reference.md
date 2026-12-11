@@ -55,18 +55,29 @@ width. `f32` and `f64` are floating-point values. Python's `integer` and
 | `--max-payload-size` | `usize` | `536870912` | `integer` | `536870912` | Maximum request body size in bytes; the default is 512 MiB. |
 | `--request-timeout-secs` | `u64` | `1800` | `integer` | `1800` | Request timeout in seconds. |
 | `--pool-idle-timeout-secs` | `u64` | `2` | — | — | Idle lifetime for pooled backend HTTP connections in seconds; 0 disables reuse. |
-| `--max-concurrent-requests` | `usize` | `32768` | `integer` | `32768` | Token bucket capacity for request admission; does not enforce a hard limit on in-flight requests. |
-| `--queue-size` | — | — | `integer` | `100` | Pending request queue capacity; `0` disables queuing and returns 429 when full. |
-| `--queue-timeout-secs` | — | — | `integer` | `60` | Maximum time in seconds spent waiting in the request queue. |
-| `--rate-limit-tokens-per-second` | — | — | `integer` | `unset` | Token bucket refill rate for request admission; unset uses `max_concurrent_requests`. These are admission tokens, not generated model tokens. |
+| `--max-concurrent-requests` | `usize` | `32768` | `integer` | `32768` | Maximum in-flight requests. The slot is held until the response body finishes or is dropped, including streaming generations. |
+| `--queue-size` | — | — | `integer` | `100` | Pending request queue capacity when the concurrency limit is reached; `0` disables queuing and returns 429. |
+| `--queue-timeout-secs` | — | — | `integer` | `60` | Maximum time in seconds a queued request waits for admission. |
+| `--rate-limit-tokens-per-second` | — | — | `integer` | `unset` | Optional request-admission rate. Unset applies no rate limit. When set, tokens are consumed at admission and are not returned when the request finishes. These are admission tokens, not generated model tokens. |
 | `--cors-allowed-origins` | `string [0..] (repeatable)` | `[]` | `string [0..]` | `[]` | Allowed browser origins, e.g. `https://example.com`; see CORS behavior below. |
 
 With no CORS origins, the server permits any origin. Supplying origins restricts
 the allowed list. For Python-only queue and rate-limit controls, use the Python
-launcher; there are no corresponding Rust CLI flags.
+launcher; the Rust CLI exposes `--max-concurrent-requests` and not the queue or
+rate flags.
 
-Admission tokens refill with elapsed time, so another request can be admitted
-while an earlier request is still running, even with `--max-concurrent-requests 1`.
+`--max-concurrent-requests` caps how many requests may be in flight at once. A
+streaming response keeps its slot until the body ends or the client disconnects.
+Finishing a request does not, by itself, impose a delay before the next one can
+start.
+
+`--rate-limit-tokens-per-second` is optional. Leave it unset for concurrency
+limiting without a throughput cap. Setting it consumes one admission token per
+accepted request. Those tokens refill at the configured rate and are not
+returned when the request finishes. A 429 from the rate limit reports
+`Retry-After` from the bucket refill time. A 429 from concurrency exhaustion
+uses a one-second floor, because the router cannot know when an in-flight
+generation will finish.
 
 ## Workers and backend
 
