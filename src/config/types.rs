@@ -5,9 +5,22 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
 use crate::program_scheduling::{
-    DecodeThroughputModel, PrefillCostModel, ProgramBindingStrategy, ProgramResumeOrder,
-    ProgramSchedulingEnableKey, TokenCountMode,
+    CapacityRepairPolicy, DecodeThroughputModel, PrefillCostModel, ProgramBindingStrategy,
+    ProgramResumeOrder, ProgramSchedulingEnableKey, TokenCountMode,
 };
+
+/// Hard session pin in front of `--policy`. `off` is the current behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionAffinityMode {
+    #[default]
+    Off,
+    Hard,
+}
+
+fn default_session_affinity_ttl_secs() -> u64 {
+    7200
+}
 
 /// Main router configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +100,18 @@ pub struct RouterConfig {
     /// `None` disables affinity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_aware_session_affinity_ttl_secs: Option<u64>,
+    /// Hard pin in front of a stateless `--policy`. Off leaves current launch lines unchanged.
+    #[serde(default)]
+    pub session_affinity: SessionAffinityMode,
+    /// Idle seconds for [`SessionAffinityMode::Hard`]. Ignored while the mode is off.
+    #[serde(default = "default_session_affinity_ttl_secs")]
+    pub session_affinity_ttl_secs: u64,
+    /// Deadline, in milliseconds (1-60000), shared by one request's candidate
+    /// HTTP workers to prepare token IDs (`/render` or `/tokenize`) for
+    /// cache-aware and KV-aware selection. A worker that has not answered by
+    /// then has no prepared tokens for that request.
+    #[serde(default = "default_prefix_preparation_timeout_ms")]
+    pub prefix_preparation_timeout_ms: u64,
     /// Health check configuration
     pub health_check: HealthCheckConfig,
     /// Enable Inference Gateway mode (false = proxy mode, true = IGW mode)
@@ -111,6 +136,12 @@ pub struct RouterConfig {
 
 fn default_profile_timeout_secs() -> u64 {
     10
+}
+
+pub const DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS: u64 = 1000;
+
+fn default_prefix_preparation_timeout_ms() -> u64 {
+    DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,9 +176,20 @@ pub enum PredictionMode {
     /// Collect and evaluate predictions without changing scheduling decisions.
     #[default]
     Shadow,
+    /// Use mature return-time predictions for regular-HTTP acting TTL decisions.
+    ///
+    /// Output-length prediction remains observational in this mode.
+    Active,
 }
 
-/// Shared configuration for workflow-profile shadow predictors.
+impl PredictionMode {
+    /// Only Active predictions may alter acting TTLs, and only outside PD mode.
+    pub(crate) fn applies_acting_ttl(self, pd_mode: bool) -> bool {
+        self == Self::Active && !pd_mode
+    }
+}
+
+/// Shared configuration for workflow-profile predictors.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PredictionProfileConfig {
     #[serde(default)]
@@ -469,6 +511,8 @@ pub struct ProgramSchedulingConfig {
     pub high_watermark_ratio: f64,
     #[serde(default = "default_program_low_watermark_ratio")]
     pub low_watermark_ratio: f64,
+    #[serde(default)]
+    pub capacity_repair_policy: CapacityRepairPolicy,
     #[serde(default = "default_program_max_segment_rounds")]
     pub max_segment_rounds: usize,
     #[serde(default = "default_program_stats_window_size")]
@@ -643,6 +687,7 @@ impl Default for ProgramSchedulingConfig {
             max_acting_ttl_seconds: default_program_max_acting_ttl_seconds(),
             high_watermark_ratio: default_program_high_watermark_ratio(),
             low_watermark_ratio: default_program_low_watermark_ratio(),
+            capacity_repair_policy: CapacityRepairPolicy::default(),
             max_segment_rounds: default_program_max_segment_rounds(),
             stats_window_size: default_program_stats_window_size(),
             enable_batch_gain_admission: default_program_enable_batch_gain_admission(),
@@ -712,6 +757,8 @@ struct ProgramSchedulingConfigInput {
     high_watermark_ratio: f64,
     #[serde(default = "default_program_low_watermark_ratio")]
     low_watermark_ratio: f64,
+    #[serde(default)]
+    capacity_repair_policy: CapacityRepairPolicy,
     #[serde(default = "default_program_max_segment_rounds")]
     max_segment_rounds: usize,
     #[serde(default = "default_program_stats_window_size")]
@@ -832,6 +879,7 @@ impl<'de> Deserialize<'de> for ProgramSchedulingConfig {
             max_acting_ttl_seconds: input.max_acting_ttl_seconds,
             high_watermark_ratio: input.high_watermark_ratio,
             low_watermark_ratio: input.low_watermark_ratio,
+            capacity_repair_policy: input.capacity_repair_policy,
             max_segment_rounds: input.max_segment_rounds,
             stats_window_size: input.stats_window_size,
             enable_batch_gain_admission: input.enable_batch_gain_admission,
@@ -996,6 +1044,10 @@ pub enum KvConnector {
     #[serde(rename = "mooncake")]
     #[value(name = "mooncake")]
     Mooncake,
+    /// Ascend MooncakeConnectorV2, with handoff metadata in the Prefill response.
+    #[serde(rename = "mooncake-v2")]
+    #[value(name = "mooncake-v2")]
+    MooncakeV2,
     /// MoRI-IO KV transfer
     #[serde(rename = "moriio")]
     #[value(name = "moriio")]
@@ -1153,6 +1205,10 @@ pub enum PolicyConfig {
     #[serde(rename = "sticky_least_loaded")]
     StickyLeastLoaded,
 
+    /// Fewest in-flight requests. Does not pin a session.
+    #[serde(rename = "least_load")]
+    LeastLoad,
+
     #[serde(rename = "rendezvous_hash")]
     RendezvousHash,
 }
@@ -1167,6 +1223,7 @@ impl PolicyConfig {
             PolicyConfig::PowerOfTwo { .. } => "power_of_two",
             PolicyConfig::ConsistentHash { .. } => "consistent_hash",
             PolicyConfig::StickyLeastLoaded => "sticky_least_loaded",
+            PolicyConfig::LeastLoad => "least_load",
             PolicyConfig::RendezvousHash => "rendezvous_hash",
         }
     }
@@ -1399,6 +1456,9 @@ impl Default for RouterConfig {
             disable_retries: false,
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
+            session_affinity: SessionAffinityMode::Off,
+            session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
             connection_mode: ConnectionMode::Http,
@@ -1420,6 +1480,11 @@ impl RouterConfig {
             policy,
             ..Default::default()
         }
+    }
+
+    /// Time HTTP workers get to prepare a request's token IDs.
+    pub fn prefix_preparation_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.prefix_preparation_timeout_ms)
     }
 
     /// Validate the configuration
@@ -1768,6 +1833,26 @@ mod tests {
         let serialized = serde_json::to_value(legacy).unwrap();
         assert_eq!(serialized["token_capacity_per_dp_rank"], 456);
         assert!(serialized.get("token_capacity_per_target").is_none());
+    }
+
+    #[test]
+    fn program_scheduling_capacity_repair_policy_is_opt_in() {
+        let defaults: ProgramSchedulingConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            defaults.capacity_repair_policy,
+            CapacityRepairPolicy::Legacy
+        );
+
+        let configured: ProgramSchedulingConfig =
+            serde_json::from_str(r#"{"capacity_repair_policy":"retention_value"}"#).unwrap();
+        assert_eq!(
+            configured.capacity_repair_policy,
+            CapacityRepairPolicy::RetentionValue
+        );
+        assert_eq!(
+            serde_json::to_value(configured).unwrap()["capacity_repair_policy"],
+            "retention_value"
+        );
     }
 
     #[test]
@@ -2281,6 +2366,9 @@ mod tests {
             disable_retries: false,
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
+            session_affinity: SessionAffinityMode::Off,
+            session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
             queue_size: 100,
@@ -2353,6 +2441,9 @@ mod tests {
             disable_retries: false,
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
+            session_affinity: SessionAffinityMode::Off,
+            session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
             queue_size: 100,
@@ -2421,6 +2512,9 @@ mod tests {
             disable_retries: false,
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
+            session_affinity: SessionAffinityMode::Off,
+            session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
             queue_size: 100,
